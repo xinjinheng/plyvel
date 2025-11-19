@@ -15,3 +15,20 @@ from ._plyvel import (  # noqa
 )
 
 from ._version import __version__  # noqa
+
+# Distributed transaction and MVCC support
+from .lock import LockManager, LockType  # noqa
+from .transaction_log import TransactionLog  # noqa
+from .transaction import (  # noqa
+    TransactionStatus,
+    IsolationLevel,
+    MVCCManager,
+    encode_key,
+    decode_key
+)
+
+from .distributed import (  # noqa
+    TransactionCoordinator,
+    TransactionParticipant,
+    DistributedDB
+)
