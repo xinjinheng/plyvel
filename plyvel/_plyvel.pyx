@@ -80,6 +80,10 @@ class IteratorInvalidError(Error):
     pass
 
 
+class IteratorTimeoutError(Error):
+    pass
+
+
 cdef int raise_for_status(Status st) except -1:
     if st.ok():
         return 0
@@ -365,7 +369,8 @@ cdef class DB:
     def iterator(self, *, reverse=False, start=None, stop=None,
                  include_start=True, include_stop=False, prefix=None,
                  include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
+                 bool verify_checksums=False, bool fill_cache=True,
+                 double timeout=0):
         return Iterator(
             self,  # db
             None,  # db_prefix
@@ -380,14 +385,17 @@ cdef class DB:
             verify_checksums,
             fill_cache,
             None,  # snapshot
+            timeout,
         )
 
-    def raw_iterator(self, *, bool verify_checksums=False, bool fill_cache=True):
+    def raw_iterator(self, *, bool verify_checksums=False, bool fill_cache=True,
+                    double timeout=0):
         return RawIterator(
             self,  # db
             verify_checksums,
             fill_cache,
             None,  # snapshot
+            timeout,
         )
 
     def snapshot(self):
@@ -504,7 +512,8 @@ cdef class PrefixedDB:
     def iterator(self, *, reverse=False, start=None, stop=None,
                  include_start=True, include_stop=False, prefix=None,
                  include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
+                 bool verify_checksums=False, bool fill_cache=True,
+                 double timeout=0):
         return Iterator(
             self.db,
             self.prefix,
@@ -519,6 +528,7 @@ cdef class PrefixedDB:
             verify_checksums,
             fill_cache,
             None,  # snapshot
+            timeout,
         )
 
     def snapshot(self):
@@ -682,17 +692,25 @@ cdef enum IteratorDirection:
 cdef class BaseIterator:
     cdef DB db
     cdef leveldb.Iterator* _iter
+    cdef double timeout  # in seconds, 0 means no timeout
+    cdef double start_time
+    cdef long iterated_count
+    cdef bytes current_key
 
     # Iterators need to be weak referencable to ensure a proper cleanup
     # from DB.close()
     cdef object __weakref__
 
     def __init__(self, DB db, bool verify_checksums, bool fill_cache,
-                 Snapshot snapshot):
+                 Snapshot snapshot, double timeout=0):
         if db._db is NULL:
             raise RuntimeError("Database or iterator is closed")
 
         self.db = db
+        self.timeout = timeout
+        self.start_time = 0.0
+        self.iterated_count = 0
+        self.current_key = None
 
         cdef ReadOptions read_options
         read_options.verify_checksums = verify_checksums
@@ -709,6 +727,51 @@ cdef class BaseIterator:
         ref_dict[iterator_id] = weakref_ref(
             self,
             lambda wr: ref_dict.pop(iterator_id))
+
+    def iterated_count(self):
+        """Return the number of items iterated so far."""
+        return self.iterated_count
+
+    def elapsed_time(self):
+        """Return the elapsed time since the iterator was created, in seconds."""
+        import time
+        return time.time() - self.start_time
+
+    def current_position(self):
+        """Return the current key position of the iterator, or None if invalid."""
+        return self.current_key
+
+    def _check_timeout(self):
+        """Check if the iterator has timed out and raise an exception if so."""
+        if self.timeout > 0:
+            import time
+            if time.time() - self.start_time > self.timeout:
+                raise IteratorTimeoutError("Iterator operation timed out")
+
+    def _safe_iteration(self, operation):
+        """Wrap an iteration operation with timeout and exception handling."""
+        import time
+        if self.start_time == 0.0:
+            self.start_time = time.time()
+
+        self._check_timeout()
+        
+        try:
+            result = operation()
+            self.iterated_count += 1
+            return result
+        except IteratorInvalidError:
+            raise
+        except Exception as e:
+            # Log the error
+            import logging
+            logging.error(f"Iterator error: {e}")
+            raise
+        finally:
+            # Update current key if iterator is still valid
+            if self._iter is not NULL and self._iter.Valid():
+                cdef Slice key_slice = self._iter.key()
+                self.current_key = key_slice.data()[:key_slice.size()]
 
     cpdef close(self):
         if self._iter is not NULL:
@@ -749,13 +812,15 @@ cdef class Iterator(BaseIterator):
     def __init__(self, DB db, bytes db_prefix, bool reverse, bytes start,
                  bytes stop, bool include_start, bool include_stop,
                  bytes prefix, bool include_key, bool include_value,
-                 bool verify_checksums, bool fill_cache, Snapshot snapshot):
+                 bool verify_checksums, bool fill_cache, Snapshot snapshot,
+                 double timeout=0):
 
         super(Iterator, self).__init__(
             db=db,
             verify_checksums=verify_checksums,
             fill_cache=fill_cache,
-            snapshot=snapshot)
+            snapshot=snapshot,
+            timeout=timeout)
 
         self.comparator = <leveldb.Comparator*>db.options.comparator
         self.direction = FORWARD if not reverse else REVERSE
@@ -868,134 +933,140 @@ cdef class Iterator(BaseIterator):
             return self.real_next()
 
     cdef real_next(self):
-        if self._iter is NULL:
-            raise RuntimeError("Database or iterator is closed")
+        def _next_operation():
+            if self._iter is NULL:
+                raise RuntimeError("Database or iterator is closed")
 
-        if self.state == IN_BETWEEN:
-            with nogil:
-                self._iter.Next()
-            if not self._iter.Valid():
-                self.state = AFTER_STOP
-                raise StopIteration
-        elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
-            self.state = IN_BETWEEN
-        elif self.state == BEFORE_START:
-            if self.start is None:
+            if self.state == IN_BETWEEN:
                 with nogil:
-                    self._iter.SeekToFirst()
-            else:
-                with nogil:
-                    self._iter.Seek(self.start_slice)
-            if not self._iter.Valid():
-                # Iterator is empty
-                raise StopIteration
-            if self.start is not None and not self.include_start:
-                # Start key is excluded, so skip past it if the db
-                # contains it.
-                if self.comparator.Compare(self._iter.key(),
-                                           self.start_slice) == 0:
+                    self._iter.Next()
+                if not self._iter.Valid():
+                    self.state = AFTER_STOP
+                    raise StopIteration
+            elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
+                self.state = IN_BETWEEN
+            elif self.state == BEFORE_START:
+                if self.start is None:
                     with nogil:
-                        self._iter.Next()
-                    if not self._iter.Valid():
-                        raise StopIteration
-            self.state = IN_BETWEEN
-        elif self.state == AFTER_STOP:
-            raise StopIteration
-
-        raise_for_status(self._iter.status())
-
-        # Check range boundaries
-        if self.stop is not None:
-            n = 1 if self.include_stop else 0
-            if self.comparator.Compare(self._iter.key(), self.stop_slice) >= n:
-                self.state = AFTER_STOP
+                        self._iter.SeekToFirst()
+                else:
+                    with nogil:
+                        self._iter.Seek(self.start_slice)
+                if not self._iter.Valid():
+                    # Iterator is empty
+                    raise StopIteration
+                if self.start is not None and not self.include_start:
+                    # Start key is excluded, so skip past it if the db
+                    # contains it.
+                    if self.comparator.Compare(self._iter.key(),
+                                               self.start_slice) == 0:
+                        with nogil:
+                            self._iter.Next()
+                        if not self._iter.Valid():
+                            raise StopIteration
+                self.state = IN_BETWEEN
+            elif self.state == AFTER_STOP:
                 raise StopIteration
 
-        return self.current()
+            raise_for_status(self._iter.status())
+
+            # Check range boundaries
+            if self.stop is not None:
+                n = 1 if self.include_stop else 0
+                if self.comparator.Compare(self._iter.key(), self.stop_slice) >= n:
+                    self.state = AFTER_STOP
+                    raise StopIteration
+
+            return self.current()
+
+        return self._safe_iteration(_next_operation)
 
     cdef real_prev(self):
-        if self._iter is NULL:
-            raise RuntimeError("Database or iterator is closed")
+        def _prev_operation():
+            if self._iter is NULL:
+                raise RuntimeError("Database or iterator is closed")
 
-        if self.state == IN_BETWEEN:
-            pass
-        elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
-            assert self._iter.Valid()
+            if self.state == IN_BETWEEN:
+                pass
+            elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
+                assert self._iter.Valid()
+                with nogil:
+                    self._iter.Prev()
+                if not self._iter.Valid():
+                    # The .seek() resulted in the first key in the database
+                    self.state = BEFORE_START
+                    raise StopIteration
+                raise_for_status(self._iter.status())
+            elif self.state == BEFORE_START:
+                raise StopIteration
+            elif self.state == AFTER_STOP:
+                if self.stop is None:
+                    # No stop key, seek to last entry
+                    with nogil:
+                        self._iter.SeekToLast()
+                else:
+                    # Seek to stop key
+                    with nogil:
+                        self._iter.Seek(self.stop_slice)
+
+                    if self._iter.Valid():
+                        # Move one step back if stop is exclusive.
+                        if not self.include_stop:
+                            with nogil:
+                                self._iter.Prev()
+                    else:
+                        # Stop key did not exist; position at the last
+                        # database entry instead.
+                        with nogil:
+                            self._iter.SeekToLast()
+
+                    # Make sure the iterator is not past the stop key
+                    if self._iter.Valid() and self.comparator.Compare(self._iter.key(), self.stop_slice) > 0:
+                        with nogil:
+                            self._iter.Prev()
+
+                if not self._iter.Valid():
+                    # No entries left
+                    raise StopIteration
+
+                # After all the stepping back, we might even have ended up
+                # *before* the start key. In this case the iterator does not
+                # yield any items.
+                if self.start is not None and self.comparator.Compare(self.start_slice, self._iter.key()) >= 0:
+                    raise StopIteration
+
+                raise_for_status(self._iter.status())
+
+            # Unlike .real_next(), first obtain the value, then move the
+            # iterator pointer (not the other way around), so that
+            # repeatedly calling it.prev() and next(it) will work as
+            # designed.
+            out = self.current()
             with nogil:
                 self._iter.Prev()
             if not self._iter.Valid():
-                # The .seek() resulted in the first key in the database
+                # Moved before the first key in the database
                 self.state = BEFORE_START
-                raise StopIteration
-            raise_for_status(self._iter.status())
-        elif self.state == BEFORE_START:
-            raise StopIteration
-        elif self.state == AFTER_STOP:
-            if self.stop is None:
-                # No stop key, seek to last entry
-                with nogil:
-                    self._iter.SeekToLast()
             else:
-                # Seek to stop key
-                with nogil:
-                    self._iter.Seek(self.stop_slice)
-
-                if self._iter.Valid():
-                    # Move one step back if stop is exclusive.
-                    if not self.include_stop:
-                        with nogil:
-                            self._iter.Prev()
-                else:
-                    # Stop key did not exist; position at the last
-                    # database entry instead.
-                    with nogil:
-                        self._iter.SeekToLast()
-
-                # Make sure the iterator is not past the stop key
-                if self._iter.Valid() and self.comparator.Compare(self._iter.key(), self.stop_slice) > 0:
-                    with nogil:
-                        self._iter.Prev()
-
-            if not self._iter.Valid():
-                # No entries left
-                raise StopIteration
-
-            # After all the stepping back, we might even have ended up
-            # *before* the start key. In this case the iterator does not
-            # yield any items.
-            if self.start is not None and self.comparator.Compare(self.start_slice, self._iter.key()) >= 0:
-                raise StopIteration
-
-            raise_for_status(self._iter.status())
-
-        # Unlike .real_next(), first obtain the value, then move the
-        # iterator pointer (not the other way around), so that
-        # repeatedly calling it.prev() and next(it) will work as
-        # designed.
-        out = self.current()
-        with nogil:
-            self._iter.Prev()
-        if not self._iter.Valid():
-            # Moved before the first key in the database
-            self.state = BEFORE_START
-        else:
-            if self.start is None:
-                # Iterator is valid
-                self.state = IN_BETWEEN
-            else:
-                # Check range boundaries
-                n = 0 if self.include_start else 1
-                if self.comparator.Compare(
-                        self._iter.key(), self.start_slice) >= n:
-                    # Iterator is valid and within range boundaries
+                if self.start is None:
+                    # Iterator is valid
                     self.state = IN_BETWEEN
                 else:
-                    # Iterator is valid, but has moved before the
-                    # 'start' key
-                    self.state = BEFORE_START
+                    # Check range boundaries
+                    n = 0 if self.include_start else 1
+                    if self.comparator.Compare(
+                            self._iter.key(), self.start_slice) >= n:
+                        # Iterator is valid and within range boundaries
+                        self.state = IN_BETWEEN
+                    else:
+                        # Iterator is valid, but has moved before the
+                        # 'start' key
+                        self.state = BEFORE_START
 
-        raise_for_status(self._iter.status())
-        return out
+            raise_for_status(self._iter.status())
+            return out
+
+        return self._safe_iteration(_prev_operation)
 
     def seek_to_start(self):
         if self._iter is NULL:
@@ -1039,6 +1110,15 @@ cdef class Iterator(BaseIterator):
 
 @cython.final
 cdef class RawIterator(BaseIterator):
+    def __init__(self, DB db, bool verify_checksums, bool fill_cache,
+                 Snapshot snapshot, double timeout=0):
+        super(RawIterator, self).__init__(
+            db=db,
+            verify_checksums=verify_checksums,
+            fill_cache=fill_cache,
+            snapshot=snapshot,
+            timeout=timeout)
+
     def valid(self):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
@@ -1046,56 +1126,76 @@ cdef class RawIterator(BaseIterator):
         return self._iter.Valid()
 
     def seek_to_first(self):
-        if self._iter is NULL:
-            raise RuntimeError("Database or iterator is closed")
+        def _seek_operation():
+            if self._iter is NULL:
+                raise RuntimeError("Database or iterator is closed")
 
-        with nogil:
-            self._iter.SeekToFirst()
+            with nogil:
+                self._iter.SeekToFirst()
 
-        raise_for_status(self._iter.status())
+            raise_for_status(self._iter.status())
+            return None
+
+        self._safe_iteration(_seek_operation)
 
     def seek_to_last(self):
-        if self._iter is NULL:
-            raise RuntimeError("Database or iterator is closed")
+        def _seek_operation():
+            if self._iter is NULL:
+                raise RuntimeError("Database or iterator is closed")
 
-        with nogil:
-            self._iter.SeekToLast()
+            with nogil:
+                self._iter.SeekToLast()
 
-        raise_for_status(self._iter.status())
+            raise_for_status(self._iter.status())
+            return None
+
+        self._safe_iteration(_seek_operation)
 
     def seek(self, bytes target not None):
-        if self._iter is NULL:
-            raise RuntimeError("Database or iterator is closed")
+        def _seek_operation():
+            if self._iter is NULL:
+                raise RuntimeError("Database or iterator is closed")
 
-        cdef Slice target_slice = Slice(target, len(target))
-        with nogil:
-            self._iter.Seek(target_slice)
+            cdef Slice target_slice = Slice(target, len(target))
+            with nogil:
+                self._iter.Seek(target_slice)
 
-        raise_for_status(self._iter.status())
+            raise_for_status(self._iter.status())
+            return None
+
+        self._safe_iteration(_seek_operation)
 
     def next(self):
-        if self._iter is NULL:
-            raise RuntimeError("Database or iterator is closed")
+        def _next_operation():
+            if self._iter is NULL:
+                raise RuntimeError("Database or iterator is closed")
 
-        if not self._iter.Valid():
-            raise IteratorInvalidError()
+            if not self._iter.Valid():
+                raise IteratorInvalidError()
 
-        with nogil:
-            self._iter.Next()
+            with nogil:
+                self._iter.Next()
 
-        raise_for_status(self._iter.status())
+            raise_for_status(self._iter.status())
+            return None
+
+        self._safe_iteration(_next_operation)
 
     def prev(self):
-        if self._iter is NULL:
-            raise RuntimeError("Database or iterator is closed")
+        def _prev_operation():
+            if self._iter is NULL:
+                raise RuntimeError("Database or iterator is closed")
 
-        if not self._iter.Valid():
-            raise IteratorInvalidError()
+            if not self._iter.Valid():
+                raise IteratorInvalidError()
 
-        with nogil:
-            self._iter.Prev()
+            with nogil:
+                self._iter.Prev()
 
-        raise_for_status(self._iter.status())
+            raise_for_status(self._iter.status())
+            return None
+
+        self._safe_iteration(_prev_operation)
 
     cpdef key(self):
         if self._iter is NULL:
@@ -1187,7 +1287,8 @@ cdef class Snapshot:
     def iterator(self, *, reverse=False, start=None, stop=None,
                  include_start=True, include_stop=False, prefix=None,
                  include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
+                 bool verify_checksums=False, bool fill_cache=True,
+                 double timeout=0):
         if self.db._db is NULL or self._snapshot is NULL:
             raise RuntimeError("Database or snapshot is closed")
 
@@ -1196,10 +1297,10 @@ cdef class Snapshot:
             stop=stop, include_start=include_start, include_stop=include_stop,
             prefix=prefix, include_key=include_key,
             include_value=include_value, verify_checksums=verify_checksums,
-            fill_cache=fill_cache, snapshot=self)
+            fill_cache=fill_cache, snapshot=self, timeout=timeout)
 
     def raw_iterator(self, *, bool verify_checksums=False,
-                     bool fill_cache=True):
+                     bool fill_cache=True, double timeout=0):
         if self.db._db is NULL or self._snapshot is NULL:
             raise RuntimeError("Database or snapshot is closed")
 
@@ -1207,4 +1308,5 @@ cdef class Snapshot:
             db=self.db,
             verify_checksums=verify_checksums,
             fill_cache=fill_cache,
-            snapshot=self)
+            snapshot=self,
+            timeout=timeout)
