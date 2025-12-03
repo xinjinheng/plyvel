@@ -14,6 +14,12 @@ Release date: 2024-01-15
 * Allow using plyvel.DB as a context manager
   (`pr #151 <https://github.com/wbolster/plyvel/pull/151>`_)
 
+* Add iterator timeout support with timeout parameter for iterator() and raw_iterator() methods
+
+* Introduce IteratorTimeoutError exception for timeout scenarios
+
+* Add current_position(), iterated_count(), and elapsed_time() methods to Iterator and RawIterator classes
+
 Plyvel 1.5.0
 ============
 

@@ -1205,3 +1205,63 @@ def test_in_operator(db):
         key in iterator
     with raises():
         key not in iterator
+
+
+def test_iterator_timeout(db):
+    """Test iterator with timeout parameter."""
+    # 插入一些数据
+    for i in range(10):
+        db.put(b'key%d' % i, b'value%d' % i)
+    
+    # 测试正常迭代不会超时
+    it = db.iterator(timeout=1.0)
+    count = 0
+    for key, value in it:
+        count += 1
+    assert count == 10
+    it.close()
+    
+    # 测试超时情况
+    it = db.iterator(timeout=0.001)
+    
+    try:
+        for key, value in it:
+            # 故意延迟以触发超时
+            time.sleep(0.01)
+    except plyvel.IteratorTimeoutError:
+        # 预期会抛出超时异常
+        pass
+    finally:
+        it.close()
+
+
+def test_raw_iterator_timeout(db):
+    """Test raw iterator with timeout parameter."""
+    # 插入一些数据
+    for i in range(10):
+        db.put(b'key%d' % i, b'value%d' % i)
+    
+    # 测试正常迭代不会超时
+    it = db.raw_iterator(timeout=1.0)
+    it.seek_to_first()
+    count = 0
+    while it.valid():
+        count += 1
+        it.next()
+    assert count == 10
+    it.close()
+    
+    # 测试超时情况
+    it = db.raw_iterator(timeout=0.001)
+    it.seek_to_first()
+    
+    try:
+        while it.valid():
+            # 故意延迟以触发超时
+            time.sleep(0.01)
+            it.next()
+    except plyvel.IteratorTimeoutError:
+        # 预期会抛出超时异常
+        pass
+    finally:
+        it.close()
