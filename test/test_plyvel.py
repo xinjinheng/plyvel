@@ -1205,3 +1205,154 @@ def test_in_operator(db):
         key in iterator
     with raises():
         key not in iterator
+
+
+def test_iterator_timeout(db):
+    """Test iterator timeout functionality."""
+    # Add some data to the database
+    for i in range(100):
+        key = ('key-%d' % i).encode('ascii')
+        value = ('value-%d' % i).encode('ascii')
+        db.put(key, value)
+    
+    # Test iterator with very short timeout
+    start_time = time.time()
+    with pytest.raises(plyvel.IteratorTimeoutError):
+        it = db.iterator(timeout=0.001)
+        for key, value in it:
+            # Simulate slow processing
+            time.sleep(0.0005)
+    
+    # Verify that the timeout was triggered
+    assert time.time() - start_time < 0.1
+
+
+def test_raw_iterator_timeout(db):
+    """Test raw iterator timeout functionality."""
+    # Add some data to the database
+    for i in range(100):
+        key = ('key-%d' % i).encode('ascii')
+        value = ('value-%d' % i).encode('ascii')
+        db.put(key, value)
+    
+    # Test raw iterator with very short timeout
+    start_time = time.time()
+    with pytest.raises(plyvel.IteratorTimeoutError):
+        it = db.raw_iterator(timeout=0.001)
+        it.seek_to_first()
+        while it.valid():
+            # Simulate slow processing
+            time.sleep(0.0005)
+            it.next()
+    
+    # Verify that the timeout was triggered
+    assert time.time() - start_time < 0.1
+
+
+def test_iterator_state_tracking(db):
+    """Test iterator state tracking functionality."""
+    # Add some data to the database
+    for i in range(10):
+        key = ('key-%d' % i).encode('ascii')
+        value = ('value-%d' % i).encode('ascii')
+        db.put(key, value)
+    
+    # Test iterator state tracking
+    it = db.iterator()
+    
+    # Check initial state
+    assert it.iterated_count() == 0
+    assert it.current_position() is None
+    
+    # Iterate through some items
+    items = []
+    for i in range(3):
+        items.append(next(it))
+    
+    # Check state after iteration
+    assert it.iterated_count() == 3
+    assert it.current_position() == items[-1][0]
+    assert it.elapsed_time() > 0
+    
+    it.close()
+
+
+def test_raw_iterator_state_tracking(db):
+    """Test raw iterator state tracking functionality."""
+    # Add some data to the database
+    for i in range(10):
+        key = ('key-%d' % i).encode('ascii')
+        value = ('value-%d' % i).encode('ascii')
+        db.put(key, value)
+    
+    # Test raw iterator state tracking
+    it = db.raw_iterator()
+    
+    # Check initial state
+    assert it.iterated_count() == 0
+    assert it.current_position() is None
+    
+    # Seek and iterate
+    it.seek_to_first()
+    assert it.valid()
+    
+    # Iterate through some items
+    for i in range(3):
+        it.next()
+    
+    # Check state after iteration
+    assert it.iterated_count() == 3
+    assert it.current_position() is not None
+    assert it.elapsed_time() > 0
+    
+    it.close()
+
+
+def test_iterator_exception_handling(db):
+    """Test iterator exception handling."""
+    # Add some data to the database
+    for i in range(10):
+        key = ('key-%d' % i).encode('ascii')
+        value = ('value-%d' % i).encode('ascii')
+        db.put(key, value)
+    
+    # Test that exceptions during iteration are properly handled
+    class TestException(Exception):
+        pass
+    
+    it = db.iterator()
+    try:
+        for key, value in it:
+            if key == b'key-5':
+                raise TestException("Test exception during iteration")
+    except TestException:
+        pass
+    
+    # Verify that resources are still available
+    assert it.iterated_count() == 6  # key-0 to key-5 is 6 items
+    it.close()
+
+
+def test_iterator_backward_compatibility(db):
+    """Test that existing code without timeout parameter still works."""
+    # Add some data to the database
+    for i in range(10):
+        key = ('key-%d' % i).encode('ascii')
+        value = ('value-%d' % i).encode('ascii')
+        db.put(key, value)
+    
+    # Test iterator without timeout parameter
+    it = db.iterator()
+    items = list(it)
+    assert len(items) == 10
+    it.close()
+    
+    # Test raw iterator without timeout parameter
+    it = db.raw_iterator()
+    it.seek_to_first()
+    count = 0
+    while it.valid():
+        count += 1
+        it.next()
+    assert count == 10
+    it.close()
