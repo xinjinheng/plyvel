@@ -12,6 +12,7 @@ from ._plyvel import (  # noqa
     IOError,
     CorruptionError,
     IteratorInvalidError,
+    IteratorTimeoutError,
 )
 
 from ._version import __version__  # noqa
