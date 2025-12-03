@@ -80,6 +80,11 @@ class IteratorInvalidError(Error):
     pass
 
 
+class IteratorTimeoutError(Error):
+    """迭代器操作超时异常"""
+    pass
+
+
 cdef int raise_for_status(Status st) except -1:
     if st.ok():
         return 0
@@ -365,7 +370,8 @@ cdef class DB:
     def iterator(self, *, reverse=False, start=None, stop=None,
                  include_start=True, include_stop=False, prefix=None,
                  include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
+                 bool verify_checksums=False, bool fill_cache=True,
+                 timeout=None):
         return Iterator(
             self,  # db
             None,  # db_prefix
@@ -380,14 +386,17 @@ cdef class DB:
             verify_checksums,
             fill_cache,
             None,  # snapshot
+            timeout=timeout,
         )
 
-    def raw_iterator(self, *, bool verify_checksums=False, bool fill_cache=True):
+    def raw_iterator(self, *, bool verify_checksums=False, bool fill_cache=True,
+                    timeout=None):
         return RawIterator(
             self,  # db
             verify_checksums,
             fill_cache,
             None,  # snapshot
+            timeout=timeout,
         )
 
     def snapshot(self):
@@ -504,7 +513,8 @@ cdef class PrefixedDB:
     def iterator(self, *, reverse=False, start=None, stop=None,
                  include_start=True, include_stop=False, prefix=None,
                  include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
+                 bool verify_checksums=False, bool fill_cache=True,
+                 timeout=None):
         return Iterator(
             self.db,
             self.prefix,
@@ -519,6 +529,7 @@ cdef class PrefixedDB:
             verify_checksums,
             fill_cache,
             None,  # snapshot
+            timeout=timeout,
         )
 
     def snapshot(self):
@@ -682,6 +693,9 @@ cdef enum IteratorDirection:
 cdef class BaseIterator:
     cdef DB db
     cdef leveldb.Iterator* _iter
+    cdef object _start_time
+    cdef int _iterated_count
+    cdef object _current_key
 
     # Iterators need to be weak referencable to ensure a proper cleanup
     # from DB.close()
@@ -693,6 +707,9 @@ cdef class BaseIterator:
             raise RuntimeError("Database or iterator is closed")
 
         self.db = db
+        self._start_time = None
+        self._iterated_count = 0
+        self._current_key = None
 
         cdef ReadOptions read_options
         read_options.verify_checksums = verify_checksums
@@ -709,6 +726,34 @@ cdef class BaseIterator:
         ref_dict[iterator_id] = weakref_ref(
             self,
             lambda wr: ref_dict.pop(iterator_id))
+
+    def _check_timeout(self, timeout):
+        """检查是否超时"""
+        if timeout is None:
+            return
+        
+        import time
+        if self._start_time is None:
+            self._start_time = time.time()
+        
+        elapsed = time.time() - self._start_time
+        if elapsed > timeout:
+            raise IteratorTimeoutError(f"Iterator operation timed out after {elapsed:.2f} seconds (timeout: {timeout}s)")
+
+    def current_position(self):
+        """返回当前迭代位置的键"""
+        return self._current_key
+
+    def iterated_count(self):
+        """返回已迭代的数量"""
+        return self._iterated_count
+
+    def elapsed_time(self):
+        """返回已耗时（秒）"""
+        import time
+        if self._start_time is None:
+            return 0.0
+        return time.time() - self._start_time
 
     cpdef close(self):
         if self._iter is not NULL:
@@ -745,11 +790,13 @@ cdef class Iterator(BaseIterator):
     cdef c_bool include_value
     cdef bytes db_prefix
     cdef size_t db_prefix_len
+    cdef object _timeout
 
     def __init__(self, DB db, bytes db_prefix, bool reverse, bytes start,
                  bytes stop, bool include_start, bool include_stop,
                  bytes prefix, bool include_key, bool include_value,
-                 bool verify_checksums, bool fill_cache, Snapshot snapshot):
+                 bool verify_checksums, bool fill_cache, Snapshot snapshot,
+                 timeout=None):
 
         super(Iterator, self).__init__(
             db=db,
@@ -759,6 +806,7 @@ cdef class Iterator(BaseIterator):
 
         self.comparator = <leveldb.Comparator*>db.options.comparator
         self.direction = FORWARD if not reverse else REVERSE
+        self._timeout = timeout
 
         if db_prefix is None:
             self.db_prefix_len = 0
@@ -871,6 +919,9 @@ cdef class Iterator(BaseIterator):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
+        # 检查超时
+        self._check_timeout(self._timeout)
+
         if self.state == IN_BETWEEN:
             with nogil:
                 self._iter.Next()
@@ -911,11 +962,21 @@ cdef class Iterator(BaseIterator):
                 self.state = AFTER_STOP
                 raise StopIteration
 
+        # 更新状态跟踪
+        self._iterated_count += 1
+        if self.include_key:
+            self._current_key = self._iter.key().data()[self.db_prefix_len:self._iter.key().size()]
+        else:
+            self._current_key = None
+
         return self.current()
 
     cdef real_prev(self):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
+
+        # 检查超时
+        self._check_timeout(self._timeout)
 
         if self.state == IN_BETWEEN:
             pass
@@ -973,6 +1034,14 @@ cdef class Iterator(BaseIterator):
         # repeatedly calling it.prev() and next(it) will work as
         # designed.
         out = self.current()
+        
+        # 更新状态跟踪
+        self._iterated_count += 1
+        if self.include_key:
+            self._current_key = self._iter.key().data()[self.db_prefix_len:self._iter.key().size()]
+        else:
+            self._current_key = None
+        
         with nogil:
             self._iter.Prev()
         if not self._iter.Valid():
@@ -1013,6 +1082,9 @@ cdef class Iterator(BaseIterator):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
+        # 检查超时
+        self._check_timeout(self._timeout)
+
         if self.db_prefix is not None:
             target = self.db_prefix + target
 
@@ -1039,6 +1111,17 @@ cdef class Iterator(BaseIterator):
 
 @cython.final
 cdef class RawIterator(BaseIterator):
+    cdef object _timeout
+
+    def __init__(self, DB db, bool verify_checksums, bool fill_cache,
+                 Snapshot snapshot, timeout=None):
+        super(RawIterator, self).__init__(
+            db=db,
+            verify_checksums=verify_checksums,
+            fill_cache=fill_cache,
+            snapshot=snapshot)
+        self._timeout = timeout
+
     def valid(self):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
@@ -1049,6 +1132,9 @@ cdef class RawIterator(BaseIterator):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
+        # 检查超时
+        self._check_timeout(self._timeout)
+
         with nogil:
             self._iter.SeekToFirst()
 
@@ -1058,6 +1144,9 @@ cdef class RawIterator(BaseIterator):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
+        # 检查超时
+        self._check_timeout(self._timeout)
+
         with nogil:
             self._iter.SeekToLast()
 
@@ -1066,6 +1155,9 @@ cdef class RawIterator(BaseIterator):
     def seek(self, bytes target not None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
+
+        # 检查超时
+        self._check_timeout(self._timeout)
 
         cdef Slice target_slice = Slice(target, len(target))
         with nogil:
@@ -1080,8 +1172,18 @@ cdef class RawIterator(BaseIterator):
         if not self._iter.Valid():
             raise IteratorInvalidError()
 
+        # 检查超时
+        self._check_timeout(self._timeout)
+
         with nogil:
             self._iter.Next()
+        
+        # 更新状态跟踪
+        self._iterated_count += 1
+        if self._iter.Valid():
+            self._current_key = self._iter.key().data()[:self._iter.key().size()]
+        else:
+            self._current_key = None
 
         raise_for_status(self._iter.status())
 
@@ -1092,8 +1194,18 @@ cdef class RawIterator(BaseIterator):
         if not self._iter.Valid():
             raise IteratorInvalidError()
 
+        # 检查超时
+        self._check_timeout(self._timeout)
+
         with nogil:
             self._iter.Prev()
+        
+        # 更新状态跟踪
+        self._iterated_count += 1
+        if self._iter.Valid():
+            self._current_key = self._iter.key().data()[:self._iter.key().size()]
+        else:
+            self._current_key = None
 
         raise_for_status(self._iter.status())
 
@@ -1187,7 +1299,8 @@ cdef class Snapshot:
     def iterator(self, *, reverse=False, start=None, stop=None,
                  include_start=True, include_stop=False, prefix=None,
                  include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
+                 bool verify_checksums=False, bool fill_cache=True,
+                 timeout=None):
         if self.db._db is NULL or self._snapshot is NULL:
             raise RuntimeError("Database or snapshot is closed")
 
@@ -1196,10 +1309,10 @@ cdef class Snapshot:
             stop=stop, include_start=include_start, include_stop=include_stop,
             prefix=prefix, include_key=include_key,
             include_value=include_value, verify_checksums=verify_checksums,
-            fill_cache=fill_cache, snapshot=self)
+            fill_cache=fill_cache, snapshot=self, timeout=timeout)
 
     def raw_iterator(self, *, bool verify_checksums=False,
-                     bool fill_cache=True):
+                     bool fill_cache=True, timeout=None):
         if self.db._db is NULL or self._snapshot is NULL:
             raise RuntimeError("Database or snapshot is closed")
 
@@ -1207,4 +1320,5 @@ cdef class Snapshot:
             db=self.db,
             verify_checksums=verify_checksums,
             fill_cache=fill_cache,
-            snapshot=self)
+            snapshot=self,
+            timeout=timeout)
