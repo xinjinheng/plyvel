@@ -162,7 +162,7 @@ LevelDB database.
       :rtype: :py:class:`WriteBatch`
 
 
-   .. py:method:: iterator(reverse=False, start=None, stop=None, include_start=True, include_stop=False, prefix=None, include_key=True, include_value=True, verify_checksums=False, fill_cache=True)
+   .. py:method:: iterator(reverse=False, start=None, stop=None, include_start=True, include_stop=False, prefix=None, include_key=True, include_value=True, verify_checksums=False, fill_cache=True, timeout=None)
 
       Create a new :py:class:`Iterator` instance for this database.
 
@@ -190,15 +190,22 @@ LevelDB database.
       :param bool include_value: whether to include values in the returned data
       :param bool verify_checksums: whether to verify checksums
       :param bool fill_cache: whether to fill the cache
+      :param float timeout: maximum time in seconds allowed for iterator operations
       :return: new :py:class:`Iterator` instance
       :rtype: :py:class:`Iterator`
 
 
-   .. py:method:: raw_iterator(verify_checksums=False, fill_cache=True)
+   .. py:method:: raw_iterator(verify_checksums=False, fill_cache=True, timeout=None)
 
       Create a new :py:class:`RawIterator` instance for this database.
 
       See the :py:class:`RawIterator` API for more information.
+
+      :param bool verify_checksums: whether to verify checksums when reading data
+      :param bool fill_cache: whether to fill the cache when reading data
+      :param float timeout: maximum time in seconds allowed for iterator operations
+      :return: new :py:class:`RawIterator` instance
+      :rtype: :py:class:`RawIterator`
 
 
    .. py:method:: snapshot()
@@ -450,18 +457,26 @@ Snapshot
       Same as :py:meth:`DB.get`, but operates on the snapshot instead.
 
 
-   .. py:method:: iterator(...)
+   .. py:method:: iterator(..., timeout=None)
 
       Create a new :py:class:`Iterator` instance for this snapshot.
 
       Same as :py:meth:`DB.iterator`, but operates on the snapshot instead.
 
+      See :py:meth:`DB.iterator`.
 
-   .. py:method:: raw_iterator(...)
+      :param float timeout: maximum time in seconds allowed for iterator operations
+
+
+   .. py:method:: raw_iterator(..., timeout=None)
 
       Create a new :py:class:`RawIterator` instance for this snapshot.
 
       Same as :py:meth:`DB.raw_iterator`, but operates on the snapshot instead.
+
+      See :py:meth:`DB.raw_iterator`.
+
+      :param float timeout: maximum time in seconds allowed for iterator operations
 
 
    .. py:method:: close()
@@ -567,6 +582,18 @@ See the LevelDB documentation for a detailed description.
    Raw iterator to iterate over a database
 
    .. versionadded:: 0.7
+
+   .. py:method:: current_position()
+
+      Return the current position of the iterator.
+
+   .. py:method:: iterated_count()
+
+      Return the number of items iterated so far.
+
+   .. py:method:: elapsed_time()
+
+      Return the elapsed time since the iterator was created.
 
    .. py:method:: valid()
 
