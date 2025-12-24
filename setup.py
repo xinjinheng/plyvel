@@ -25,6 +25,7 @@ ext_modules = [
         sources=['plyvel/_plyvel.cpp', 'plyvel/comparator.cpp'],
         libraries=['leveldb'],
         extra_compile_args=extra_compile_args,
+        language='c++'
     )
 ]
 
