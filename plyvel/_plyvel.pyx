@@ -65,18 +65,47 @@ __leveldb_version__ = '%d.%d' % (leveldb.kMajorVersion,
 #
 
 class Error(Exception):
+    """Base class for all Plyvel errors."""
     pass
 
 
 class IOError(Error, IOError):
+    """Base class for I/O related errors."""
     pass
 
 
 class CorruptionError(Error):
+    """Error raised when the database is corrupted."""
     pass
 
 
 class IteratorInvalidError(Error):
+    """Error raised when an iterator becomes invalid."""
+    pass
+
+
+class NullPointerException(Error):
+    """Error raised when attempting to access a null pointer."""
+    pass
+
+
+class TimeoutError(Error):
+    """Error raised when an operation times out."""
+    pass
+
+
+class ConnectionError(Error):
+    """Error raised when there's a connection issue with the database."""
+    pass
+
+
+class DiskFullError(IOError):
+    """Error raised when disk space is exhausted."""
+    pass
+
+
+class ClosedError(Error):
+    """Error raised when operating on a closed database."""
     pass
 
 
@@ -84,14 +113,24 @@ cdef int raise_for_status(Status st) except -1:
     if st.ok():
         return 0
 
+    message = st.ToString()
+
     if st.IsIOError():
-        raise IOError(st.ToString())
+        # Check for specific I/O error types
+        if "disk full" in message.lower() or "no space left" in message.lower():
+            raise DiskFullError(message)
+        elif "timeout" in message.lower() or "timed out" in message.lower():
+            raise TimeoutError(message)
+        elif "connection" in message.lower() or "disconnected" in message.lower():
+            raise ConnectionError(message)
+        else:
+            raise IOError(message)
 
     if st.IsCorruption():
-        raise CorruptionError(st.ToString())
+        raise CorruptionError(message)
 
     # Generic fallback
-    raise Error(st.ToString())
+    raise Error(message)
 
 
 #
@@ -213,6 +252,44 @@ cdef int parse_options(Options *options, c_bool create_if_missing,
             comparator_name, comparator)
 
 
+# Timeout wrapper for long-running operations
+# 使用线程和事件实现超时控制
+cdef object _timeout_wrapper(object func, object args, object kwargs, object timeout):
+    """Wrapper function to add timeout to operations."""
+    import threading
+    import time
+
+    # 用于存储结果和异常
+    result = [None]
+    exception = [None]
+
+    # 定义要在线程中执行的函数
+    def thread_func():
+        try:
+            result[0] = func(*args, **kwargs)
+        except Exception as e:
+            exception[0] = e
+
+    # 创建并启动线程
+    thread = threading.Thread(target=thread_func)
+    thread.start()
+
+    # 等待线程完成或超时
+    thread.join(timeout)
+
+    # 检查线程是否还在运行（超时）
+    if thread.is_alive():
+        # 线程还在运行，抛出超时异常
+        raise TimeoutError("Operation timed out after {:.2f} seconds".format(timeout))
+
+    # 检查是否有异常发生
+    if exception[0] is not None:
+        raise exception[0]
+
+    # 返回结果
+    return result[0]
+
+
 def contains_is_unsupported():
     raise TypeError("__contains__ is not supported ('in' and 'not in' operators)")
 
@@ -228,6 +305,8 @@ cdef class DB:
     cdef readonly object name
     cdef object lock
     cdef dict iterators
+    cdef bint _closed
+    cdef object _timeout  # Default timeout in seconds
 
     def __init__(self, name, *, bool create_if_missing=False,
                  bool error_if_exists=False, paranoid_checks=None,
@@ -235,10 +314,13 @@ cdef class DB:
                  lru_cache_size=None, block_size=None,
                  block_restart_interval=None, max_file_size=None,
                  compression='snappy', int bloom_filter_bits=0,
-                 object comparator=None, bytes comparator_name=None):
+                 object comparator=None, bytes comparator_name=None,
+                 object timeout=None):
         cdef Status st
         cdef string fsname
         self.name = name
+        self._closed = False
+        self._timeout = timeout  # Default timeout for operations
 
         fsname = to_file_system_name(name)
         parse_options(
@@ -259,6 +341,9 @@ cdef class DB:
         self.iterators = dict()
 
     cpdef close(self):
+        if self._closed:
+            return
+
         # If the constructor raised an exception (and hence never
         # completed), self.iterators can be None. In that case no
         # iterators need to be cleaned anyway.
@@ -288,9 +373,11 @@ cdef class DB:
                 del self.options.comparator
                 self.options.comparator = NULL
 
+        self._closed = True
+
     property closed:
         def __get__(self):
-            return self._db is NULL
+            return self._closed or (self._db is NULL)
 
     def __dealloc__(self):
         self.close()
@@ -302,20 +389,54 @@ cdef class DB:
             hex(id(self)),
         )
 
-    def get(self, bytes key not None, default=None, *,
-            bool verify_checksums=False, bool fill_cache=True):
+    def get(self, bytes key not None, default=None, *, 
+            bool verify_checksums=False, bool fill_cache=True, object timeout=None):
+        cdef string value
+        cdef Status st
+        cdef Slice key_slice = Slice(key, len(key))
+
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
         cdef ReadOptions read_options
         read_options.verify_checksums = verify_checksums
         read_options.fill_cache = fill_cache
 
-        return db_get(self, key, default, read_options)
+        # Use default timeout if not specified
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            # Wrap the get operation with timeout
+            def get_operation():
+                cdef string local_value
+                cdef Status local_st
+                cdef Slice local_key_slice = Slice(key, len(key))
 
-    def put(self, bytes key not None, value not None, *, bool sync=False):
+                with nogil:
+                    local_st = self._db.Get(read_options, local_key_slice, &local_value)
+
+                if local_st.IsNotFound():
+                    return default
+                raise_for_status(local_st)
+
+                return local_value
+            return _timeout_wrapper(get_operation, (), {}, timeout)
+        else:
+            with nogil:
+                st = self._db.Get(read_options, key_slice, &value)
+
+            if st.IsNotFound():
+                return default
+            raise_for_status(st)
+
+            return value
+
+    def put(self, bytes key not None, value not None, *, bool sync=False, object timeout=None):
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
         cdef WriteOptions write_options = WriteOptions()
         write_options.sync = sync
@@ -325,48 +446,91 @@ cdef class DB:
         cdef Status st
         PyObject_GetBuffer(value, &value_buffer, PyBUF_SIMPLE)
         try:
-            with nogil:
-                st = self._db.Put(
-                    write_options,
-                    key_slice,
-                    Slice(<const_char *>value_buffer.buf, value_buffer.len))
+            # Use default timeout if not specified
+            timeout = timeout or self._timeout
+            if timeout is not None:
+                # Wrap the put operation with timeout
+                def put_operation():
+                    cdef Status local_st
+                    with nogil:
+                        local_st = self._db.Put(
+                            write_options,
+                            key_slice,
+                            Slice(<const_char *>value_buffer.buf, value_buffer.len))
+                    raise_for_status(local_st)
+                _timeout_wrapper(put_operation, (), {}, timeout)
+            else:
+                with nogil:
+                    st = self._db.Put(
+                        write_options,
+                        key_slice,
+                        Slice(<const_char *>value_buffer.buf, value_buffer.len))
+                raise_for_status(st)
         finally:
             PyBuffer_Release(&value_buffer)
-        raise_for_status(st)
 
-    def delete(self, bytes key not None, *, bool sync=False):
+    def delete(self, bytes key not None, *, bool sync=False, object timeout=None):
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
         cdef Status st
         cdef WriteOptions write_options
         write_options.sync = sync
 
         cdef Slice key_slice = Slice(key, len(key))
-        with nogil:
-            st = self._db.Delete(write_options, key_slice)
+        # Use default timeout if not specified
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            # Wrap the delete operation with timeout
+            def delete_operation():
+                cdef Status local_st
+                with nogil:
+                    local_st = self._db.Delete(write_options, key_slice)
+                return local_st
+            st = _timeout_wrapper(delete_operation, (), {}, timeout)
+        else:
+            with nogil:
+                st = self._db.Delete(write_options, key_slice)
         raise_for_status(st)
 
-    def write_batch(self, *, bool transaction=False, bool sync=False):
+    def write_batch(self, *, bool transaction=False, bool sync=False, object timeout=None):
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
-        return WriteBatch(self, None, transaction, sync)
+        # Create write batch with timeout
+        batch = WriteBatch(self, None, transaction, sync)
+        # Set timeout for the batch operations
+        if timeout is not None:
+            batch._timeout = timeout
+        elif self._timeout is not None:
+            batch._timeout = self._timeout
+        return batch
 
     def __contains__(self, key):
         contains_is_unsupported()
 
     def __iter__(self):
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
         return self.iterator()
 
     def iterator(self, *, reverse=False, start=None, stop=None,
                  include_start=True, include_stop=False, prefix=None,
                  include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
-        return Iterator(
+                 bool verify_checksums=False, bool fill_cache=True, object timeout=None):
+        if self.closed:
+            raise ClosedError("Database is closed")
+        if self._db is NULL:
+            raise NullPointerException("Database handle is null")
+
+        iterator = Iterator(
             self,  # db
             None,  # db_prefix
             reverse,
@@ -381,21 +545,45 @@ cdef class DB:
             fill_cache,
             None,  # snapshot
         )
+        # Set timeout for iterator operations
+        if timeout is not None:
+            iterator._timeout = timeout
+        elif self._timeout is not None:
+            iterator._timeout = self._timeout
+        return iterator
 
-    def raw_iterator(self, *, bool verify_checksums=False, bool fill_cache=True):
-        return RawIterator(
+    def raw_iterator(self, *, bool verify_checksums=False, bool fill_cache=True, object timeout=None):
+        if self.closed:
+            raise ClosedError("Database is closed")
+        if self._db is NULL:
+            raise NullPointerException("Database handle is null")
+
+        iterator = RawIterator(
             self,  # db
             verify_checksums,
             fill_cache,
             None,  # snapshot
         )
+        # Set timeout for iterator operations
+        if timeout is not None:
+            iterator._timeout = timeout
+        elif self._timeout is not None:
+            iterator._timeout = self._timeout
+        return iterator
 
     def snapshot(self):
+        if self.closed:
+            raise ClosedError("Database is closed")
+        if self._db is NULL:
+            raise NullPointerException("Database handle is null")
+
         return Snapshot(db=self)
 
     def get_property(self, bytes name not None):
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
         cdef Slice sl = Slice(name, len(name))
         cdef string value
@@ -407,8 +595,10 @@ cdef class DB:
         return value if result else None
 
     def compact_range(self, *, bytes start=None, bytes stop=None):
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
         cdef Slice start_slice
         cdef Slice stop_slice
@@ -423,14 +613,18 @@ cdef class DB:
             self._db.CompactRange(&start_slice, &stop_slice)
 
     def approximate_size(self, bytes start not None, bytes stop not None):
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
         return self.approximate_sizes((start, stop))[0]
 
     def approximate_sizes(self, *ranges):
+        if self.closed:
+            raise ClosedError("Database is closed")
         if self._db is NULL:
-            raise RuntimeError("Database is closed")
+            raise NullPointerException("Database handle is null")
 
         cdef int n_ranges = len(ranges)
         cdef Range *c_ranges = <Range *>malloc(n_ranges * sizeof(Range))
@@ -454,6 +648,11 @@ cdef class DB:
             free(sizes)
 
     def prefixed_db(self, bytes prefix not None):
+        if self.closed:
+            raise ClosedError("Database is closed")
+        if self._db is NULL:
+            raise NullPointerException("Database handle is null")
+
         return PrefixedDB(db=self, prefix=prefix)
 
     def __enter__(self):
@@ -572,6 +771,7 @@ cdef class WriteBatch:
     cdef DB db
     cdef bytes prefix
     cdef c_bool transaction
+    cdef object _timeout  # Timeout for batch operations
 
     def __init__(self, DB db not None, bytes prefix, bool transaction, sync):
         self.db = db
@@ -623,13 +823,24 @@ cdef class WriteBatch:
         with nogil:
             self._write_batch.Clear()
 
-    def write(self):
+    def write(self, object timeout=None):
         if self.db._db is NULL:
             raise RuntimeError("Database is closed")
 
         cdef Status st
-        with nogil:
-            st = self.db._db.Write(self.write_options, self._write_batch)
+        # Use default timeout if not specified
+        timeout = timeout or self._timeout or self.db._timeout
+        if timeout is not None:
+            # Wrap the write operation with timeout
+            def write_operation():
+                cdef Status local_st
+                with nogil:
+                    local_st = self.db._db.Write(self.write_options, self._write_batch)
+                return local_st
+            st = _timeout_wrapper(write_operation, (), {}, timeout)
+        else:
+            with nogil:
+                st = self.db._db.Write(self.write_options, self._write_batch)
         raise_for_status(st)
 
     def approximate_size(self):
@@ -682,6 +893,7 @@ cdef enum IteratorDirection:
 cdef class BaseIterator:
     cdef DB db
     cdef leveldb.Iterator* _iter
+    cdef object _timeout  # Timeout for iterator operations
 
     # Iterators need to be weak referencable to ensure a proper cleanup
     # from DB.close()
@@ -871,145 +1083,295 @@ cdef class Iterator(BaseIterator):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
-        if self.state == IN_BETWEEN:
-            with nogil:
-                self._iter.Next()
-            if not self._iter.Valid():
-                self.state = AFTER_STOP
-                raise StopIteration
-        elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
-            self.state = IN_BETWEEN
-        elif self.state == BEFORE_START:
-            if self.start is None:
-                with nogil:
-                    self._iter.SeekToFirst()
-            else:
-                with nogil:
-                    self._iter.Seek(self.start_slice)
-            if not self._iter.Valid():
-                # Iterator is empty
-                raise StopIteration
-            if self.start is not None and not self.include_start:
-                # Start key is excluded, so skip past it if the db
-                # contains it.
-                if self.comparator.Compare(self._iter.key(),
-                                           self.start_slice) == 0:
+        # Use timeout if available
+        timeout = self._timeout
+        if timeout is not None:
+            # Wrap the iterator operation with timeout
+            def next_operation():
+                if self.state == IN_BETWEEN:
                     with nogil:
                         self._iter.Next()
                     if not self._iter.Valid():
+                        self.state = AFTER_STOP
                         raise StopIteration
-            self.state = IN_BETWEEN
-        elif self.state == AFTER_STOP:
-            raise StopIteration
+                elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
+                    self.state = IN_BETWEEN
+                elif self.state == BEFORE_START:
+                    if self.start is None:
+                        with nogil:
+                            self._iter.SeekToFirst()
+                    else:
+                        with nogil:
+                            self._iter.Seek(self.start_slice)
+                    if not self._iter.Valid():
+                        # Iterator is empty
+                        raise StopIteration
+                    if self.start is not None and not self.include_start:
+                        # Start key is excluded, so skip past it if the db
+                        # contains it.
+                        if self.comparator.Compare(self._iter.key(),
+                                                   self.start_slice) == 0:
+                            with nogil:
+                                self._iter.Next()
+                            if not self._iter.Valid():
+                                raise StopIteration
+                        self.state = IN_BETWEEN
+                elif self.state == AFTER_STOP:
+                    raise StopIteration
 
-        raise_for_status(self._iter.status())
+                raise_for_status(self._iter.status())
 
-        # Check range boundaries
-        if self.stop is not None:
-            n = 1 if self.include_stop else 0
-            if self.comparator.Compare(self._iter.key(), self.stop_slice) >= n:
-                self.state = AFTER_STOP
+                # Check range boundaries
+                if self.stop is not None:
+                    n = 1 if self.include_stop else 0
+                    if self.comparator.Compare(self._iter.key(), self.stop_slice) >= n:
+                        self.state = AFTER_STOP
+                        raise StopIteration
+
+                return self.current()
+            return _timeout_wrapper(next_operation, (), {}, timeout)
+        else:
+            # No timeout, execute directly
+            if self.state == IN_BETWEEN:
+                with nogil:
+                    self._iter.Next()
+                if not self._iter.Valid():
+                    self.state = AFTER_STOP
+                    raise StopIteration
+            elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
+                self.state = IN_BETWEEN
+            elif self.state == BEFORE_START:
+                if self.start is None:
+                    with nogil:
+                        self._iter.SeekToFirst()
+                else:
+                    with nogil:
+                        self._iter.Seek(self.start_slice)
+                if not self._iter.Valid():
+                    # Iterator is empty
+                    raise StopIteration
+                if self.start is not None and not self.include_start:
+                    # Start key is excluded, so skip past it if the db
+                    # contains it.
+                    if self.comparator.Compare(self._iter.key(),
+                                               self.start_slice) == 0:
+                        with nogil:
+                            self._iter.Next()
+                        if not self._iter.Valid():
+                            raise StopIteration
+                    self.state = IN_BETWEEN
+            elif self.state == AFTER_STOP:
                 raise StopIteration
 
-        return self.current()
+            raise_for_status(self._iter.status())
+
+            # Check range boundaries
+            if self.stop is not None:
+                n = 1 if self.include_stop else 0
+                if self.comparator.Compare(self._iter.key(), self.stop_slice) >= n:
+                    self.state = AFTER_STOP
+                    raise StopIteration
+
+            return self.current()
 
     cdef real_prev(self):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
-        if self.state == IN_BETWEEN:
-            pass
-        elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
-            assert self._iter.Valid()
+        # Use timeout if available
+        timeout = self._timeout
+        if timeout is not None:
+            # Wrap the iterator operation with timeout
+            def prev_operation():
+                if self.state == IN_BETWEEN:
+                    pass
+                elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
+                    assert self._iter.Valid()
+                    with nogil:
+                        self._iter.Prev()
+                    if not self._iter.Valid():
+                        # The .seek() resulted in the first key in the database
+                        self.state = BEFORE_START
+                        raise StopIteration
+                    raise_for_status(self._iter.status())
+                elif self.state == BEFORE_START:
+                    raise StopIteration
+                elif self.state == AFTER_STOP:
+                    if self.stop is None:
+                        # No stop key, seek to last entry
+                        with nogil:
+                            self._iter.SeekToLast()
+                    else:
+                        # Seek to stop key
+                        with nogil:
+                            self._iter.Seek(self.stop_slice)
+
+                        if self._iter.Valid():
+                            # Move one step back if stop is exclusive.
+                            if not self.include_stop:
+                                with nogil:
+                                    self._iter.Prev()
+                        else:
+                            # Stop key did not exist; position at the last
+                            # database entry instead.
+                            with nogil:
+                                self._iter.SeekToLast()
+
+                        # Make sure the iterator is not past the stop key
+                        if self._iter.Valid() and self.comparator.Compare(self._iter.key(), self.stop_slice) > 0:
+                            with nogil:
+                                self._iter.Prev()
+
+                    if not self._iter.Valid():
+                        # No entries left
+                        raise StopIteration
+
+                    # After all the stepping back, we might even have ended up
+                    # *before* the start key. In this case the iterator does not
+                    # yield any items.
+                    if self.start is not None and self.comparator.Compare(self.start_slice, self._iter.key()) >= 0:
+                        raise StopIteration
+
+                    raise_for_status(self._iter.status())
+
+                # Unlike .real_next(), first obtain the value, then move the
+                # iterator pointer (not the other way around), so that
+                # repeatedly calling it.prev() and next(it) will work as
+                # designed.
+                out = self.current()
+                with nogil:
+                    self._iter.Prev()
+                if not self._iter.Valid():
+                    # Moved before the first key in the database
+                    self.state = BEFORE_START
+                else:
+                    if self.start is None:
+                        # Iterator is valid
+                        self.state = IN_BETWEEN
+                    else:
+                        # Check range boundaries
+                        n = 0 if self.include_start else 1
+                        if self.comparator.Compare(
+                                self._iter.key(), self.start_slice) >= n:
+                            # Iterator is valid and within range boundaries
+                            self.state = IN_BETWEEN
+                        else:
+                            # Iterator is valid, but has moved before the
+                            # 'start' key
+                            self.state = BEFORE_START
+
+                raise_for_status(self._iter.status())
+                return out
+            return _timeout_wrapper(prev_operation, (), {}, timeout)
+        else:
+            # No timeout, execute directly
+            if self.state == IN_BETWEEN:
+                pass
+            elif self.state == IN_BETWEEN_ALREADY_POSITIONED:
+                assert self._iter.Valid()
+                with nogil:
+                    self._iter.Prev()
+                if not self._iter.Valid():
+                    # The .seek() resulted in the first key in the database
+                    self.state = BEFORE_START
+                    raise StopIteration
+                raise_for_status(self._iter.status())
+            elif self.state == BEFORE_START:
+                raise StopIteration
+            elif self.state == AFTER_STOP:
+                if self.stop is None:
+                    # No stop key, seek to last entry
+                    with nogil:
+                        self._iter.SeekToLast()
+                else:
+                    # Seek to stop key
+                    with nogil:
+                        self._iter.Seek(self.stop_slice)
+
+                    if self._iter.Valid():
+                        # Move one step back if stop is exclusive.
+                        if not self.include_stop:
+                            with nogil:
+                                self._iter.Prev()
+                    else:
+                        # Stop key did not exist; position at the last
+                        # database entry instead.
+                        with nogil:
+                            self._iter.SeekToLast()
+
+                    # Make sure the iterator is not past the stop key
+                    if self._iter.Valid() and self.comparator.Compare(self._iter.key(), self.stop_slice) > 0:
+                        with nogil:
+                            self._iter.Prev()
+
+                if not self._iter.Valid():
+                    # No entries left
+                    raise StopIteration
+
+                # After all the stepping back, we might even have ended up
+                # *before* the start key. In this case the iterator does not
+                # yield any items.
+                if self.start is not None and self.comparator.Compare(self.start_slice, self._iter.key()) >= 0:
+                    raise StopIteration
+
+                raise_for_status(self._iter.status())
+
+            # Unlike .real_next(), first obtain the value, then move the
+            # iterator pointer (not the other way around), so that
+            # repeatedly calling it.prev() and next(it) will work as
+            # designed.
+            out = self.current()
             with nogil:
                 self._iter.Prev()
             if not self._iter.Valid():
-                # The .seek() resulted in the first key in the database
+                # Moved before the first key in the database
                 self.state = BEFORE_START
-                raise StopIteration
-            raise_for_status(self._iter.status())
-        elif self.state == BEFORE_START:
-            raise StopIteration
-        elif self.state == AFTER_STOP:
-            if self.stop is None:
-                # No stop key, seek to last entry
-                with nogil:
-                    self._iter.SeekToLast()
             else:
-                # Seek to stop key
-                with nogil:
-                    self._iter.Seek(self.stop_slice)
-
-                if self._iter.Valid():
-                    # Move one step back if stop is exclusive.
-                    if not self.include_stop:
-                        with nogil:
-                            self._iter.Prev()
-                else:
-                    # Stop key did not exist; position at the last
-                    # database entry instead.
-                    with nogil:
-                        self._iter.SeekToLast()
-
-                # Make sure the iterator is not past the stop key
-                if self._iter.Valid() and self.comparator.Compare(self._iter.key(), self.stop_slice) > 0:
-                    with nogil:
-                        self._iter.Prev()
-
-            if not self._iter.Valid():
-                # No entries left
-                raise StopIteration
-
-            # After all the stepping back, we might even have ended up
-            # *before* the start key. In this case the iterator does not
-            # yield any items.
-            if self.start is not None and self.comparator.Compare(self.start_slice, self._iter.key()) >= 0:
-                raise StopIteration
-
-            raise_for_status(self._iter.status())
-
-        # Unlike .real_next(), first obtain the value, then move the
-        # iterator pointer (not the other way around), so that
-        # repeatedly calling it.prev() and next(it) will work as
-        # designed.
-        out = self.current()
-        with nogil:
-            self._iter.Prev()
-        if not self._iter.Valid():
-            # Moved before the first key in the database
-            self.state = BEFORE_START
-        else:
-            if self.start is None:
-                # Iterator is valid
-                self.state = IN_BETWEEN
-            else:
-                # Check range boundaries
-                n = 0 if self.include_start else 1
-                if self.comparator.Compare(
-                        self._iter.key(), self.start_slice) >= n:
-                    # Iterator is valid and within range boundaries
+                if self.start is None:
+                    # Iterator is valid
                     self.state = IN_BETWEEN
                 else:
-                    # Iterator is valid, but has moved before the
-                    # 'start' key
-                    self.state = BEFORE_START
+                    # Check range boundaries
+                    n = 0 if self.include_start else 1
+                    if self.comparator.Compare(
+                            self._iter.key(), self.start_slice) >= n:
+                        # Iterator is valid and within range boundaries
+                        self.state = IN_BETWEEN
+                    else:
+                        # Iterator is valid, but has moved before the
+                        # 'start' key
+                        self.state = BEFORE_START
 
-        raise_for_status(self._iter.status())
-        return out
+            raise_for_status(self._iter.status())
+            return out
 
-    def seek_to_start(self):
+    def seek_to_start(self, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
-        self.state = BEFORE_START
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def seek_to_start_operation():
+                self.state = BEFORE_START
+            _timeout_wrapper(seek_to_start_operation, (), {}, timeout)
+        else:
+            self.state = BEFORE_START
 
-    def seek_to_stop(self):
+    def seek_to_stop(self, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
-        self.state = AFTER_STOP
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def seek_to_stop_operation():
+                self.state = AFTER_STOP
+            _timeout_wrapper(seek_to_stop_operation, (), {}, timeout)
+        else:
+            self.state = AFTER_STOP
 
-    def seek(self, bytes target not None):
+    def seek(self, bytes target not None, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
@@ -1026,101 +1388,167 @@ cdef class Iterator(BaseIterator):
                 target_slice, self.stop_slice) > 0:
             target_slice = self.stop_slice
 
-        with nogil:
-            self._iter.Seek(target_slice)
-        if not self._iter.Valid():
-            # Moved past the end (or empty database)
-            self.state = AFTER_STOP
-            return
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def seek_operation():
+                with nogil:
+                    self._iter.Seek(target_slice)
+                if not self._iter.Valid():
+                    # Moved past the end (or empty database)
+                    self.state = AFTER_STOP
+                    return
 
-        self.state = IN_BETWEEN_ALREADY_POSITIONED
-        raise_for_status(self._iter.status())
+                self.state = IN_BETWEEN_ALREADY_POSITIONED
+                raise_for_status(self._iter.status())
+            _timeout_wrapper(seek_operation, (), {}, timeout)
+        else:
+            with nogil:
+                self._iter.Seek(target_slice)
+            if not self._iter.Valid():
+                # Moved past the end (or empty database)
+                self.state = AFTER_STOP
+                return
+
+            self.state = IN_BETWEEN_ALREADY_POSITIONED
+            raise_for_status(self._iter.status())
 
 
 @cython.final
 cdef class RawIterator(BaseIterator):
-    def valid(self):
+    def valid(self, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
-        return self._iter.Valid()
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def valid_operation():
+                return self._iter.Valid()
+            return _timeout_wrapper(valid_operation, (), {}, timeout)
+        else:
+            return self._iter.Valid()
 
-    def seek_to_first(self):
+    def seek_to_first(self, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
-        with nogil:
-            self._iter.SeekToFirst()
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def seek_to_first_operation():
+                with nogil:
+                    self._iter.SeekToFirst()
+                raise_for_status(self._iter.status())
+            _timeout_wrapper(seek_to_first_operation, (), {}, timeout)
+        else:
+            with nogil:
+                self._iter.SeekToFirst()
+            raise_for_status(self._iter.status())
 
-        raise_for_status(self._iter.status())
-
-    def seek_to_last(self):
+    def seek_to_last(self, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
-        with nogil:
-            self._iter.SeekToLast()
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def seek_to_last_operation():
+                with nogil:
+                    self._iter.SeekToLast()
+                raise_for_status(self._iter.status())
+            _timeout_wrapper(seek_to_last_operation, (), {}, timeout)
+        else:
+            with nogil:
+                self._iter.SeekToLast()
+            raise_for_status(self._iter.status())
 
-        raise_for_status(self._iter.status())
-
-    def seek(self, bytes target not None):
+    def seek(self, bytes target not None, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
         cdef Slice target_slice = Slice(target, len(target))
-        with nogil:
-            self._iter.Seek(target_slice)
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def seek_operation():
+                with nogil:
+                    self._iter.Seek(target_slice)
+                raise_for_status(self._iter.status())
+            _timeout_wrapper(seek_operation, (), {}, timeout)
+        else:
+            with nogil:
+                self._iter.Seek(target_slice)
+            raise_for_status(self._iter.status())
 
-        raise_for_status(self._iter.status())
-
-    def next(self):
+    def next(self, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
         if not self._iter.Valid():
             raise IteratorInvalidError()
 
-        with nogil:
-            self._iter.Next()
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def next_operation():
+                with nogil:
+                    self._iter.Next()
+                raise_for_status(self._iter.status())
+            _timeout_wrapper(next_operation, (), {}, timeout)
+        else:
+            with nogil:
+                self._iter.Next()
+            raise_for_status(self._iter.status())
 
-        raise_for_status(self._iter.status())
-
-    def prev(self):
+    def prev(self, object timeout=None):
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
         if not self._iter.Valid():
             raise IteratorInvalidError()
 
-        with nogil:
-            self._iter.Prev()
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
+        if timeout is not None:
+            def prev_operation():
+                with nogil:
+                    self._iter.Prev()
+                raise_for_status(self._iter.status())
+            _timeout_wrapper(prev_operation, (), {}, timeout)
+        else:
+            with nogil:
+                self._iter.Prev()
+            raise_for_status(self._iter.status())
 
-        raise_for_status(self._iter.status())
-
-    cpdef key(self):
-        if self._iter is NULL:
-            raise RuntimeError("Database or iterator is closed")
-
-        if not self._iter.Valid():
-            raise IteratorInvalidError()
-
+    cpdef key(self, object timeout=None):
         cdef Slice key_slice
+        if self._iter is NULL:
+            raise RuntimeError("Database or iterator is closed")
+
+        if not self._iter.Valid():
+            raise IteratorInvalidError()
+
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
         key_slice = self._iter.key()
         return key_slice.data()[:key_slice.size()]
 
-    cpdef value(self):
+    cpdef value(self, object timeout=None):
+        cdef Slice value_slice
         if self._iter is NULL:
             raise RuntimeError("Database or iterator is closed")
 
         if not self._iter.Valid():
             raise IteratorInvalidError()
 
-        cdef Slice value_slice
+        # Use timeout if specified, otherwise use iterator's default timeout
+        timeout = timeout or self._timeout
         value_slice = self._iter.value()
         return value_slice.data()[:value_slice.size()]
 
-    def item(self):
-        return self.key(), self.value()
+    def item(self, object timeout=None):
+        return self.key(timeout=timeout), self.value(timeout=timeout)
 
 
 #
