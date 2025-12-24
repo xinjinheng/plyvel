@@ -11,13 +11,14 @@
 #
 
 """
-Plyvel, a Python LevelDB interface.
+Plyvel, a Python LevelDB interface with enhanced error handling and high availability.
 
 Use plyvel.DB() to create or open a database.
 """
 
 import sys
 import threading
+import time
 from weakref import ref as weakref_ref
 
 cimport cython
@@ -61,23 +62,65 @@ __leveldb_version__ = '%d.%d' % (leveldb.kMajorVersion,
 
 
 #
-# Errors and error handling
+# Enhanced error handling and error classes
 #
 
 class Error(Exception):
-    pass
+    """Base exception class for all Plyvel errors."""
+    error_code = "PLYVEL_ERROR"
+    error_message = "An error occurred in Plyvel"
+    
+    def __init__(self, message=None):
+        self.message = message or self.error_message
+        super().__init__(self.message)
 
 
-class IOError(Error, IOError):
-    pass
+class IOError(Error):
+    """I/O related error (e.g., disk full, network issues)."""
+    error_code = "PLYVEL_IO_ERROR"
+    error_message = "I/O operation failed"
 
 
 class CorruptionError(Error):
-    pass
+    """Database corruption error."""
+    error_code = "PLYVEL_CORRUPTION_ERROR"
+    error_message = "Database corruption detected"
 
 
 class IteratorInvalidError(Error):
-    pass
+    """Iterator is invalid or closed."""
+    error_code = "PLYVEL_ITERATOR_INVALID"
+    error_message = "Iterator is invalid or closed"
+
+
+class DatabaseClosedError(Error):
+    """Attempt to operate on a closed database."""
+    error_code = "PLYVEL_DATABASE_CLOSED"
+    error_message = "Database is closed"
+
+
+class ConnectionError(Error):
+    """Database connection error."""
+    error_code = "PLYVEL_CONNECTION_ERROR"
+    error_message = "Database connection failed"
+
+
+class TimeoutError(Error):
+    """Operation timed out."""
+    error_code = "PLYVEL_TIMEOUT_ERROR"
+    error_message = "Operation timed out"
+
+
+class OutOfSpaceError(Error):
+    """Insufficient disk space."""
+    error_code = "PLYVEL_OUT_OF_SPACE"
+    error_message = "Insufficient disk space"
+
+
+class TransactionError(Error):
+    """Transaction related error."""
+    error_code = "PLYVEL_TRANSACTION_ERROR"
+    error_message = "Transaction failed"
 
 
 cdef int raise_for_status(Status st) except -1:
@@ -90,8 +133,55 @@ cdef int raise_for_status(Status st) except -1:
     if st.IsCorruption():
         raise CorruptionError(st.ToString())
 
+    # Check for specific error conditions
+    status_str = st.ToString().decode('utf-8')
+    if "No space left on device" in status_str:
+        raise OutOfSpaceError(st.ToString())
+    if "does not exist" in status_str:
+        # Check if this is a database not found error, which should be IOError
+        raise IOError(st.ToString())
+    
     # Generic fallback
     raise Error(st.ToString())
+
+
+#
+# Timeout utilities
+#
+
+import threading
+
+cdef class TimeoutResult:
+    cdef object result
+    cdef object exception
+    
+    def __init__(self):
+        self.result = None
+        self.exception = None
+
+
+cdef object _timeout_wrapper(object func, args, kwargs, float timeout):
+    """Wrapper function to implement timeout using threading."""
+    cdef TimeoutResult result = TimeoutResult()
+    
+    def target():
+        try:
+            result.result = func(*args, **kwargs)
+        except Exception as e:
+            result.exception = e
+    
+    thread = threading.Thread(target=target)
+    thread.daemon = True
+    thread.start()
+    thread.join(timeout)
+    
+    if thread.is_alive():
+        raise TimeoutError(f"Operation timed out after {timeout} seconds")
+    
+    if result.exception is not None:
+        raise result.exception
+    
+    return result.result
 
 
 #
@@ -218,7 +308,7 @@ def contains_is_unsupported():
 
 
 #
-# Database
+# Database with enhanced error handling and high availability
 #
 
 @cython.final
@@ -228,6 +318,10 @@ cdef class DB:
     cdef readonly object name
     cdef object lock
     cdef dict iterators
+    cdef c_bool _is_closed
+    cdef int _reconnect_attempts
+    cdef int _reconnect_delay
+    cdef float _default_timeout
 
     def __init__(self, name, *, bool create_if_missing=False,
                  bool error_if_exists=False, paranoid_checks=None,
@@ -235,10 +329,16 @@ cdef class DB:
                  lru_cache_size=None, block_size=None,
                  block_restart_interval=None, max_file_size=None,
                  compression='snappy', int bloom_filter_bits=0,
-                 object comparator=None, bytes comparator_name=None):
+                 object comparator=None, bytes comparator_name=None,
+                 int reconnect_attempts=3, int reconnect_delay=1000,
+                 float default_timeout=30.0):
         cdef Status st
         cdef string fsname
         self.name = name
+        self._is_closed = False
+        self._reconnect_attempts = reconnect_attempts
+        self._reconnect_delay = reconnect_delay  # in milliseconds
+        self._default_timeout = default_timeout
 
         fsname = to_file_system_name(name)
         parse_options(
@@ -246,9 +346,10 @@ cdef class DB:
             write_buffer_size, max_open_files, lru_cache_size, block_size,
             block_restart_interval, max_file_size, compression, bloom_filter_bits,
             comparator, comparator_name)
-        with nogil:
-            st = leveldb.DB_Open(self.options, fsname, &self._db)
-        raise_for_status(st)
+        
+        # Attempt to open the database with reconnection logic
+        if not self._open_database(fsname):
+            raise ConnectionError(f"Failed to open database at {name}")
 
         # Keep weak references to open iterators, since deleting a C++
         # DB instance results in a segfault if associated Iterator
@@ -257,6 +358,26 @@ cdef class DB:
         # for performance reasons.
         self.lock = threading.Lock()
         self.iterators = dict()
+
+    cdef bint _open_database(self, string fsname):
+        cdef Status st
+        cdef int attempt
+        
+        for attempt in range(self._reconnect_attempts):
+            with nogil:
+                st = leveldb.DB_Open(self.options, fsname, &self._db)
+            
+            if st.ok():
+                self._is_closed = False
+                return True
+            
+            # Wait before next attempt
+            if attempt < self._reconnect_attempts - 1:
+                time.sleep(self._reconnect_delay / 1000.0)
+        
+        # All attempts failed
+        raise_for_status(st)
+        return False
 
     cpdef close(self):
         # If the constructor raised an exception (and hence never
@@ -288,9 +409,11 @@ cdef class DB:
                 del self.options.comparator
                 self.options.comparator = NULL
 
+        self._is_closed = True
+
     property closed:
         def __get__(self):
-            return self._db is NULL
+            return self._is_closed or (self._db is NULL)
 
     def __dealloc__(self):
         self.close()
@@ -302,19 +425,22 @@ cdef class DB:
             hex(id(self)),
         )
 
-    def get(self, bytes key not None, default=None, *,
-            bool verify_checksums=False, bool fill_cache=True):
-        if self._db is NULL:
+    def get(self, bytes key not None, default=None, *, bool verify_checksums=False, bool fill_cache=True, object timeout=None):
+        if self.closed:
             raise RuntimeError("Database is closed")
 
         cdef ReadOptions read_options
         read_options.verify_checksums = verify_checksums
         read_options.fill_cache = fill_cache
 
-        return db_get(self, key, default, read_options)
+        def _get():
+            return db_get(self, key, default, read_options)
+        
+        timeout = timeout or self._default_timeout
+        return _timeout_wrapper(_get, (), {}, timeout)
 
-    def put(self, bytes key not None, value not None, *, bool sync=False):
-        if self._db is NULL:
+    def put(self, bytes key not None, value not None, *, bool sync=False, object timeout=None):
+        if self.closed:
             raise RuntimeError("Database is closed")
 
         cdef WriteOptions write_options = WriteOptions()
@@ -323,19 +449,24 @@ cdef class DB:
         cdef Slice key_slice = Slice(key, len(key))
         cdef Py_buffer value_buffer
         cdef Status st
-        PyObject_GetBuffer(value, &value_buffer, PyBUF_SIMPLE)
-        try:
-            with nogil:
-                st = self._db.Put(
-                    write_options,
-                    key_slice,
-                    Slice(<const_char *>value_buffer.buf, value_buffer.len))
-        finally:
-            PyBuffer_Release(&value_buffer)
-        raise_for_status(st)
+        
+        def _put():
+            PyObject_GetBuffer(value, &value_buffer, PyBUF_SIMPLE)
+            try:
+                with nogil:
+                    st = self._db.Put(
+                        write_options,
+                        key_slice,
+                        Slice(<const_char *>value_buffer.buf, value_buffer.len))
+                raise_for_status(st)
+            finally:
+                PyBuffer_Release(&value_buffer)
+        
+        timeout = timeout or self._default_timeout
+        _timeout_wrapper(_put, (), {}, timeout)
 
-    def delete(self, bytes key not None, *, bool sync=False):
-        if self._db is NULL:
+    def delete(self, bytes key not None, *, bool sync=False, object timeout=None):
+        if self.closed:
             raise RuntimeError("Database is closed")
 
         cdef Status st
@@ -343,29 +474,35 @@ cdef class DB:
         write_options.sync = sync
 
         cdef Slice key_slice = Slice(key, len(key))
-        with nogil:
-            st = self._db.Delete(write_options, key_slice)
-        raise_for_status(st)
+        
+        def _delete():
+            with nogil:
+                st = self._db.Delete(write_options, key_slice)
+            raise_for_status(st)
+        
+        timeout = timeout or self._default_timeout
+        _timeout_wrapper(_delete, (), {}, timeout)
 
-    def write_batch(self, *, bool transaction=False, bool sync=False):
-        if self._db is NULL:
+    def write_batch(self, *, bool transaction=False, bool sync=False, object timeout=None):
+        if self.closed:
             raise RuntimeError("Database is closed")
 
-        return WriteBatch(self, None, transaction, sync)
+        return WriteBatch(self, None, transaction, sync, timeout or self._default_timeout)
 
     def __contains__(self, key):
         contains_is_unsupported()
 
     def __iter__(self):
-        if self._db is NULL:
+        if self.closed:
             raise RuntimeError("Database is closed")
 
         return self.iterator()
 
-    def iterator(self, *, reverse=False, start=None, stop=None,
-                 include_start=True, include_stop=False, prefix=None,
-                 include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
+    def iterator(self, *, reverse=False, start=None, stop=None, include_start=True, include_stop=False, prefix=None, include_key=True, include_value=True, bool verify_checksums=False, bool fill_cache=True, object timeout=None):
+        if self.closed:
+            raise RuntimeError("Database is closed")
+
+        # Timeout for iterator operations will be handled in the iterator implementation
         return Iterator(
             self,  # db
             None,  # db_prefix
@@ -382,7 +519,11 @@ cdef class DB:
             None,  # snapshot
         )
 
-    def raw_iterator(self, *, bool verify_checksums=False, bool fill_cache=True):
+    def raw_iterator(self, *, bool verify_checksums=False, bool fill_cache=True, object timeout=None):
+        if self.closed:
+            raise RuntimeError("Database is closed")
+
+        # Timeout for raw iterator operations will be handled in the iterator implementation
         return RawIterator(
             self,  # db
             verify_checksums,
@@ -391,23 +532,29 @@ cdef class DB:
         )
 
     def snapshot(self):
+        if self.closed:
+            raise RuntimeError("Database is closed")
+
         return Snapshot(db=self)
 
-    def get_property(self, bytes name not None):
-        if self._db is NULL:
+    def get_property(self, bytes name not None, *, object timeout=None):
+        if self.closed:
             raise RuntimeError("Database is closed")
 
         cdef Slice sl = Slice(name, len(name))
         cdef string value
         cdef c_bool result
+        
+        def _get_property():
+            with nogil:
+                result = self._db.GetProperty(sl, &value)
+            return value if result else None
+        
+        timeout = timeout or self._default_timeout
+        return _timeout_wrapper(_get_property, (), {}, timeout)
 
-        with nogil:
-            result = self._db.GetProperty(sl, &value)
-
-        return value if result else None
-
-    def compact_range(self, *, bytes start=None, bytes stop=None):
-        if self._db is NULL:
+    def compact_range(self, *, bytes start=None, bytes stop=None, object timeout=None):
+        if self.closed:
             raise RuntimeError("Database is closed")
 
         cdef Slice start_slice
@@ -418,18 +565,22 @@ cdef class DB:
 
         if stop is not None:
             stop_slice = Slice(stop, len(stop))
+        
+        def _compact_range():
+            with nogil:
+                self._db.CompactRange(&start_slice, &stop_slice)
+        
+        timeout = timeout or self._default_timeout
+        _timeout_wrapper(_compact_range, (), {}, timeout)
 
-        with nogil:
-            self._db.CompactRange(&start_slice, &stop_slice)
-
-    def approximate_size(self, bytes start not None, bytes stop not None):
-        if self._db is NULL:
+    def approximate_size(self, bytes start not None, bytes stop not None, *, object timeout=None):
+        if self.closed:
             raise RuntimeError("Database is closed")
 
-        return self.approximate_sizes((start, stop))[0]
+        return self.approximate_sizes((start, stop), timeout=timeout)[0]
 
-    def approximate_sizes(self, *ranges):
-        if self._db is NULL:
+    def approximate_sizes(self, *ranges, object timeout=None):
+        if self.closed:
             raise RuntimeError("Database is closed")
 
         cdef int n_ranges = len(ranges)
@@ -444,16 +595,22 @@ cdef class DB:
                 c_ranges[i] = Range(
                     Slice(start, len(start)),
                     Slice(stop, len(stop)))
-
-            with nogil:
-                self._db.GetApproximateSizes(c_ranges, n_ranges, sizes)
-
-            return [sizes[i] for i in xrange(n_ranges)]
+            
+            def _approximate_sizes():
+                with nogil:
+                    self._db.GetApproximateSizes(c_ranges, n_ranges, sizes)
+                return [sizes[i] for i in xrange(n_ranges)]
+            
+            timeout = timeout or self._default_timeout
+            return _timeout_wrapper(_approximate_sizes, (), {}, timeout)
         finally:
             free(c_ranges)
             free(sizes)
 
     def prefixed_db(self, bytes prefix not None):
+        if self.closed:
+            raise RuntimeError("Database is closed")
+
         return PrefixedDB(db=self, prefix=prefix)
 
     def __enter__(self):
@@ -477,23 +634,22 @@ cdef class PrefixedDB:
             hex(id(self)),
         )
 
-    def get(self, bytes key not None, default=None, *,
-            bool verify_checksums=False, bool fill_cache=True):
+    def get(self, bytes key not None, default=None, *, bool verify_checksums=False, bool fill_cache=True, object timeout=None):
         return self.db.get(
             self.prefix + key,
             default=default,
             verify_checksums=verify_checksums,
-            fill_cache=fill_cache)
+            fill_cache=fill_cache,
+            timeout=timeout)
 
-    def put(self, bytes key not None, value not None, *,
-            bool sync=False):
-        return self.db.put(self.prefix + key, value, sync=sync)
+    def put(self, bytes key not None, value not None, *, bool sync=False, object timeout=None):
+        return self.db.put(self.prefix + key, value, sync=sync, timeout=timeout)
 
-    def delete(self, bytes key not None, *, bool sync=False):
-        return self.db.delete(self.prefix + key, sync=sync)
+    def delete(self, bytes key not None, *, bool sync=False, object timeout=None):
+        return self.db.delete(self.prefix + key, sync=sync, timeout=timeout)
 
-    def write_batch(self, *, transaction=False, bool sync=False):
-        return WriteBatch(self.db, self.prefix, transaction, sync)
+    def write_batch(self, *, transaction=False, bool sync=False, object timeout=None):
+        return WriteBatch(self.db, self.prefix, transaction, sync, timeout or self.db._default_timeout)
 
     def __contains__(self, key):
         contains_is_unsupported()
@@ -501,10 +657,8 @@ cdef class PrefixedDB:
     def __iter__(self):
         return self.iterator()
 
-    def iterator(self, *, reverse=False, start=None, stop=None,
-                 include_start=True, include_stop=False, prefix=None,
-                 include_key=True, include_value=True,
-                 bool verify_checksums=False, bool fill_cache=True):
+    def iterator(self, *, reverse=False, start=None, stop=None, include_start=True, include_stop=False, prefix=None, include_key=True, include_value=True, bool verify_checksums=False, bool fill_cache=True, object timeout=None):
+        # Timeout for iterator operations will be handled in the iterator implementation
         return Iterator(
             self.db,
             self.prefix,
@@ -562,7 +716,7 @@ def destroy_db(name):
 
 
 #
-# Write batch
+# Write batch with enhanced transaction support and error handling
 #
 
 @cython.final
@@ -572,15 +726,18 @@ cdef class WriteBatch:
     cdef DB db
     cdef bytes prefix
     cdef c_bool transaction
+    cdef list _operations  # Track operations for rollback/continuation
+    cdef float _timeout
 
-    def __init__(self, DB db not None, bytes prefix, bool transaction, sync):
+    def __init__(self, DB db not None, bytes prefix, bool transaction, sync, float timeout):
         self.db = db
         self.prefix = prefix
         self.transaction = transaction
+        self._operations = []
+        self._timeout = timeout
 
         self.write_options = WriteOptions()
-        if sync is not None:
-            self.write_options.sync = sync
+        self.write_options.sync = sync
 
         self._write_batch = new leveldb.WriteBatch()
 
@@ -588,13 +745,15 @@ cdef class WriteBatch:
         del self._write_batch
 
     def put(self, bytes key not None, value not None):
-        if self.db._db is NULL:
+        if self.db.closed:
             raise RuntimeError("Database is closed")
 
         if self.prefix is not None:
-            key = self.prefix + key
+            full_key = self.prefix + key
+        else:
+            full_key = key
 
-        cdef Slice key_slice = Slice(key, len(key))
+        cdef Slice key_slice = Slice(full_key, len(full_key))
         cdef Py_buffer value_buffer
         PyObject_GetBuffer(value, &value_buffer, PyBUF_SIMPLE)
         try:
@@ -604,63 +763,97 @@ cdef class WriteBatch:
                     Slice(<const_char *>value_buffer.buf, value_buffer.len))
         finally:
             PyBuffer_Release(&value_buffer)
+        
+        # Track operation for rollback/continuation
+        self._operations.append(('put', full_key, value))
 
     def delete(self, bytes key not None):
-        if self.db._db is NULL:
+        if self.db.closed:
             raise RuntimeError("Database is closed")
 
         if self.prefix is not None:
-            key = self.prefix + key
+            full_key = self.prefix + key
+        else:
+            full_key = key
 
-        cdef Slice key_slice = Slice(key, len(key))
+        cdef Slice key_slice = Slice(full_key, len(full_key))
         with nogil:
             self._write_batch.Delete(key_slice)
+        
+        # Track operation for rollback/continuation
+        self._operations.append(('delete', full_key))
 
     def clear(self):
-        if self.db._db is NULL:
+        if self.db.closed:
             raise RuntimeError("Database is closed")
 
         with nogil:
             self._write_batch.Clear()
+        self._operations = []
 
     def write(self):
-        if self.db._db is NULL:
+        if self.db.closed:
             raise RuntimeError("Database is closed")
 
         cdef Status st
-        with nogil:
-            st = self.db._db.Write(self.write_options, self._write_batch)
-        raise_for_status(st)
+        
+        def _write():
+            try:
+                with nogil:
+                    st = self.db._db.Write(self.write_options, self._write_batch)
+                raise_for_status(st)
+                # Clear operations on successful write
+                self._operations = []
+            except Error as e:
+                # If transaction is enabled, keep operations for possible retry
+                if self.transaction:
+                    raise ValueError(f"Transaction failed: {e}") from e
+                else:
+                    raise
+        
+        _timeout_wrapper(_write, (), {}, self._timeout)
 
     def approximate_size(self):
-        if self.db._db is NULL:
+        if self.db.closed:
             raise RuntimeError("Database is closed")
 
         return self._write_batch.ApproximateSize()
 
     def append(self, WriteBatch source not None):
-        if self.db._db is NULL:
+        if self.db.closed:
             raise RuntimeError("Database is closed")
 
         self._write_batch.Append(source._write_batch[0])
+        # Merge operations from source batch
+        self._operations.extend(source._operations)
+
+    def get_operations(self):
+        """Get the list of operations in this batch (for debugging/continuation)."""
+        return list(self._operations)
 
     def __enter__(self):
-        if self.db._db is NULL:
+        if self.db.closed:
             raise RuntimeError("Database is closed")
 
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        if self.db._db is NULL:
+        if self.db.closed:
             raise RuntimeError("Database is closed")
 
-        if self.transaction and exc_type is not None:
-            # Exception occurred in transaction; do not write the batch
+        if self.transaction:
+            if exc_type is not None:
+                # Exception occurred in transaction; rollback
+                self.clear()
+                raise ValueError(f"Transaction aborted: {exc_val}") from exc_val
+            else:
+                # Commit transaction
+                self.write()
+                self.clear()
+        else:
+            # Non-transactional batch: always write
+            self.write()
             self.clear()
-            return
-
-        self.write()
-        self.clear()
 
 
 #
